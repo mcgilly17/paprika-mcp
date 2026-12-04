@@ -1,5 +1,8 @@
 import { gzipSync } from "node:zlib";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type {
   ApiResponse,
   Category,
@@ -10,36 +13,127 @@ import type {
 } from "./types.js";
 
 const BASE_URL = "https://www.paprikaapp.com/api/v1/sync";
+const MAX_RETRIES = 4;
+const REQUEST_TIMEOUT_MS = 8000;
+const BURST_LIMIT = 8;
+const SUSTAINED_DELAY_MS = 3800;
+const TARPIT_BACKOFF_MS = 15000;
+
+interface CachedRecipeEntry {
+  hash: string;
+  recipe: Recipe;
+}
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
 
 export class PaprikaClient {
   private authHeader: string;
+  private cachePath: string | null;
 
   // Caches
   private recipeListCache: RecipeItem[] | null = null;
-  private recipeCacheByUid = new Map<string, { hash: string; recipe: Recipe }>();
+  private recipeCacheByUid = new Map<string, CachedRecipeEntry>();
   private categoriesCache: Category[] | null = null;
 
   constructor(email: string, password: string) {
     this.authHeader =
       "Basic " + Buffer.from(`${email}:${password}`).toString("base64");
+    this.cachePath = this.resolveCachePath(email);
+    this.loadDiskCache();
+  }
+
+  private resolveCachePath(email: string): string | null {
+    if (process.env.PAPRIKA_DISABLE_CACHE === "1") {
+      return null;
+    }
+    const dir =
+      process.env.PAPRIKA_CACHE_DIR ||
+      path.join(os.homedir(), ".cache", "paprika-mcp");
+    const key = createHash("sha256")
+      .update(email.toLowerCase())
+      .digest("hex")
+      .slice(0, 12);
+    return path.join(dir, `recipes-${key}.json`);
+  }
+
+  private loadDiskCache(): void {
+    if (!this.cachePath) return;
+    try {
+      if (!fs.existsSync(this.cachePath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.cachePath, "utf8")) as Record<
+        string,
+        CachedRecipeEntry
+      >;
+      if (raw && typeof raw === "object") {
+        for (const [uid, entry] of Object.entries(raw)) {
+          if (entry && entry.recipe && entry.hash) {
+            this.recipeCacheByUid.set(uid, entry);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt cache file; it will be rebuilt incrementally.
+    }
+  }
+
+  private saveDiskCache(): void {
+    if (!this.cachePath) return;
+    try {
+      fs.mkdirSync(path.dirname(this.cachePath), { recursive: true, mode: 0o700 });
+      const obj = Object.fromEntries(this.recipeCacheByUid.entries());
+      const tmp = `${this.cachePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
+      fs.renameSync(tmp, this.cachePath);
+    } catch {
+      // Non-fatal; in-memory cache still holds recipes.
+    }
   }
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
-    const res = await fetch(`${BASE_URL}${path}`, {
-      ...init,
-      headers: {
-        Authorization: this.authHeader,
-        ...init?.headers,
-      },
-    });
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        const res = await fetch(`${BASE_URL}${path}`, {
+          ...init,
+          signal: init?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          headers: {
+            Authorization: this.authHeader,
+            ...init?.headers,
+          },
+        });
 
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`Paprika API ${res.status}: ${text}`);
+        if (!res.ok) {
+          const text = await res.text().catch(() => "");
+          if (
+            (res.status === 429 || res.status >= 500) &&
+            attempt < MAX_RETRIES
+          ) {
+            const delay =
+              500 * 2 ** attempt + Math.floor(Math.random() * 200);
+            await sleep(delay);
+            continue;
+          }
+          throw new Error(`Paprika API ${res.status}: ${text}`);
+        }
+
+        const json = (await res.json()) as ApiResponse<T>;
+        return json.result;
+      } catch (err) {
+        lastError = err;
+        const isHttpNonRetryable =
+          err instanceof Error && err.message.startsWith("Paprika API ");
+        if (isHttpNonRetryable || attempt >= MAX_RETRIES) {
+          throw err;
+        }
+        const isTimeout = err instanceof Error && err.name === "TimeoutError";
+        const delay = isTimeout
+          ? TARPIT_BACKOFF_MS * (attempt + 1)
+          : 500 * 2 ** attempt + Math.floor(Math.random() * 200);
+        await sleep(delay);
+      }
     }
-
-    const json = (await res.json()) as ApiResponse<T>;
-    return json.result;
+    throw lastError;
   }
 
   async listRecipes(): Promise<RecipeItem[]> {
@@ -49,7 +143,10 @@ export class PaprikaClient {
     return items;
   }
 
-  async getRecipe(uid: string): Promise<Recipe> {
+  async getRecipe(
+    uid: string,
+    options?: { skipDiskSave?: boolean }
+  ): Promise<Recipe> {
     const items = await this.listRecipes();
     const item = items.find((r) => r.uid === uid);
     const currentHash = item?.hash;
@@ -61,15 +158,41 @@ export class PaprikaClient {
 
     const recipe = await this.request<Recipe>(`/recipe/${uid}/`);
     this.recipeCacheByUid.set(uid, {
-      hash: recipe.hash,
+      hash: recipe.hash || currentHash || "",
       recipe,
     });
+    if (!options?.skipDiskSave) {
+      this.saveDiskCache();
+    }
     return recipe;
   }
 
   async getAllRecipes(): Promise<Recipe[]> {
     const items = await this.listRecipes();
-    return Promise.all(items.map((item) => this.getRecipe(item.uid)));
+    const results: Recipe[] = new Array(items.length);
+    let networkFetches = 0;
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const cached = this.recipeCacheByUid.get(item.uid);
+      if (cached && item.hash && cached.hash === item.hash) {
+        results[i] = cached.recipe;
+        continue;
+      }
+      if (networkFetches >= BURST_LIMIT) {
+        await sleep(SUSTAINED_DELAY_MS);
+      }
+      results[i] = await this.getRecipe(item.uid, { skipDiskSave: true });
+      networkFetches++;
+      if (networkFetches % 5 === 0) {
+        this.saveDiskCache();
+      }
+    }
+
+    if (networkFetches > 0) {
+      this.saveDiskCache();
+    }
+    return results;
   }
 
   async listCategories(): Promise<Category[]> {
@@ -168,5 +291,6 @@ export class PaprikaClient {
   private invalidateRecipeCache(uid: string): void {
     this.recipeCacheByUid.delete(uid);
     this.recipeListCache = null;
+    this.saveDiskCache();
   }
 }
